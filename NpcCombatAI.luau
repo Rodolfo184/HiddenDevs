@@ -1,7 +1,7 @@
 -- Connected Discord-GitHub
 --!strict
 
--- server side npc combat: tagged rigs duel players one at a time, then walk home when dragged off
+-- server-side combat AI for npcs tagged CombatNpc
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -10,54 +10,54 @@ local PathfindingService = game:GetService("PathfindingService")
 local PhysicsService = game:GetService("PhysicsService")
 local Workspace = game:GetService("Workspace")
 
-local NPC_TAG = "CombatNpc" -- a level designer opts a rig in with this tag, no hardcoded folders
-local NPC_GROUP = "CombatNpcs" -- own collision group, a pack walks through itself, no jamming
-local THINK_INTERVAL = 0.1 -- 10 decisions a second still reads as instant and keeps big camps cheap
+local NPC_TAG = "CombatNpc" -- CollectionService tag
+local NPC_GROUP = "CombatNpcs" -- npcs don't collide with each other
+local THINK_INTERVAL = 0.1 -- seconds between decisions per npc
 
-local LOSE_SIGHT_TIME = 3 -- seconds it keeps hunting the last spot it saw you before giving up
-local CHASE_RANGE_MULT = 1.5 -- sight range once fighting, stepping 1 stud out won't shake it
-local FOV_COS = math.cos(math.rad(70)) -- 140 degree view cone, as a cosine to compare against a dot
-local HEARING_RANGE = 8 -- closer than this it notices you even from behind
+local LOSE_SIGHT_TIME = 3 -- seconds before a lost target is dropped
+local CHASE_RANGE_MULT = 1.5 -- range multiplier once already in combat
+local FOV_COS = math.cos(math.rad(70)) -- 140 degree FOV, compared against a dot product
+local HEARING_RANGE = 8 -- players this close are noticed from behind
 
-local STUCK_SPEED = 1.5 -- studs/s, walking slower than this means it's pushing into a wall
+local STUCK_SPEED = 1.5 -- studs/s, below this the npc counts as stuck
 local STUCK_TIME = 0.8
-local PATH_FOLLOW_TIME = 4 -- paths go stale quickly, the target doesn't stand still
-local PATH_REPLAN_DISTANCE = 8 -- the goal moved this far since the path was made: drop it
+local PATH_FOLLOW_TIME = 4 -- seconds before a computed path expires
+local PATH_REPLAN_DISTANCE = 8 -- replan if the goal moved this far
 local WAYPOINT_REACH = 2.5
-local MAX_PATHS = 4 -- ComputeAsync is the expensive call, cap how many run at once
-local PATH_AGENT = { AgentRadius = 2.5, AgentCanJump = true } -- wider than R6, corners won't snag
+local MAX_PATHS = 4 -- max concurrent ComputeAsync calls
+local PATH_AGENT = { AgentRadius = 2.5, AgentCanJump = true }
 
-local TURN_TIME = 5 -- seconds one npc keeps the turn before the longest waiter takes over
+local TURN_TIME = 5 -- seconds per attack turn
 local CIRCLE_RADIUS = 11
-local CIRCLE_SPEED = 0.6 -- radians per second
-local CIRCLE_SPACING = math.rad(40) -- smallest gap two waiters keep on the circle
+local CIRCLE_SPEED = 0.6 -- rad/s
+local CIRCLE_SPACING = math.rad(40) -- min angle between circling npcs
 
-local COMMIT_SHARE = 0.45 -- tracks you for the first 45% of a windup, after that sidesteps work
-local AIM_LEAD = 0.5 -- aims at half of the distance you'll cover before the hit lands
+local COMMIT_SHARE = 0.45 -- fraction of the windup spent tracking the target
+local AIM_LEAD = 0.5 -- target prediction factor
 local CHAIN_CHANCE = 0.6
 local HITBOX_WIDTH = 5
-local HITBOX_HEIGHT = 6 -- tall enough to still catch someone mid jump
+local HITBOX_HEIGHT = 6
 
 local HIT_STUN = 0.45
-local GUARD_HITS = 3 -- hits inside GUARD_WINDOW before it may raise a block
+local GUARD_HITS = 3 -- hits within GUARD_WINDOW before blocking
 local GUARD_WINDOW = 2
 local GUARD_TIME = 1.2
-local PARRY_WINDOW = 0.3 -- the opening part of a block other systems can treat as a parry
-local BLOCK_REFUND = 0.7 -- standalone mode only: share of a blocked hit it gets back
+local PARRY_WINDOW = 0.3 -- seconds at the start of a block flagged as Parrying
+local BLOCK_REFUND = 0.7 -- health refunded per hit taken while guarding
 local SLOW_TIME = 0.5
 local SLOW_SPEED = 6
 
 local HOME_REACH = 3
 local RESPAWN_TIME = 8
 
-local TELL_COLOR = Color3.fromRGB(255, 140, 60) -- windup outline, the player's cue to dodge
+local TELL_COLOR = Color3.fromRGB(255, 140, 60) -- windup highlight
 local GUARD_COLOR = Color3.fromRGB(90, 170, 255)
 
 local LOCOMOTION: { [string]: boolean } = { Idle = true, Walk = true, Run = true }
--- all optional, the id lives in a <Name>Anim attribute on the rig (Attack1Anim and so on)
+-- optional, ids are read from <Name>Anim attributes
 local ANIMATIONS = { "Idle", "Walk", "Run", "Attack1", "Attack2", "Attack3", "Block", "Hurt" }
 
--- per rig tuning, any of these can be overridden by an attribute of the same name in PascalCase
+-- default settings, each can be overridden by a PascalCase attribute
 local DEFAULTS = {
 	damage = 12,
 	aggroRange = 60,
@@ -73,7 +73,7 @@ local DEFAULTS = {
 }
 type Settings = typeof(DEFAULTS)
 
--- typo'd state names fail the type check instead of quietly never matching
+-- npc states
 type State = "Idle" | "Chase" | "Circle" | "Windup" | "Recover" | "Guard" | "Stunned" | "Return"
 
 type Npc = {
@@ -81,13 +81,13 @@ type Npc = {
 	humanoid: Humanoid,
 	root: BasePart,
 	facing: Attachment,
-	aligner: AlignOrientation, -- turns it with AutoRotate off, so it can strafe and still face you
+	aligner: AlignOrientation, -- handles rotation since AutoRotate is off
 	tell: Highlight,
 	tellToken: number,
 	tracks: { [string]: AnimationTrack },
 	locomotion: string?,
 	settings: Settings,
-	template: Model, -- untouched copy that respawns are cloned from
+	template: Model, -- clean copy used for respawning
 	parent: Instance,
 	home: CFrame,
 	state: State,
@@ -101,9 +101,9 @@ type Npc = {
 	commitAt: number,
 	stunUntil: number,
 	guardUntil: number,
-	waitingSince: number, -- math.huge while it isn't queued for a turn
+	waitingSince: number, -- math.huge when not queued
 	combo: number,
-	swingId: number, -- bump it to cancel the hit startSwing has queued
+	swingId: number, -- incremented to cancel a pending hit
 	orbitDirection: number,
 	path: { PathWaypoint }?,
 	pathIndex: number,
@@ -112,42 +112,37 @@ type Npc = {
 	pathPending: boolean,
 	stuckFor: number,
 	lastPosition: Vector3,
-	lastHealth: number, -- HealthChanged gives no old value, the difference is worked out from this
+	lastHealth: number, -- used to work out damage taken
 	hitTimes: { number },
 	connections: { RBXScriptConnection },
 }
 
-type Turn = { holder: Npc, endsAt: number } -- one per player being fought, only the holder swings
+type Turn = { holder: Npc, endsAt: number } -- which npc may attack each player
 
 
 local npcs: { [Model]: Npc } = {}
-local turns: { [Model]: Turn } = {} -- keyed by the player's character
+local turns: { [Model]: Turn } = {} -- keyed by character
 local pathsRunning = 0
 
--- RegisterCollisionGroup throws if the name is already taken
 if not PhysicsService:IsCollisionGroupRegistered(NPC_GROUP) then
 	PhysicsService:RegisterCollisionGroup(NPC_GROUP)
 end
 PhysicsService:CollisionGroupSetCollidable(NPC_GROUP, NPC_GROUP, false)
 
--- one shared params object, hasLineOfSight only swaps its filter list per check
 local sightParams = RaycastParams.new()
 sightParams.FilterType = Enum.RaycastFilterType.Exclude
-sightParams.CollisionGroup = NPC_GROUP -- the ray acts like an npc body and passes through the pack
-sightParams.RespectCanCollide = true -- effects and other non solid parts never hide a player
+sightParams.CollisionGroup = NPC_GROUP -- ignore other npcs
+sightParams.RespectCanCollide = true -- ignore non-collidable parts
 
 local hitParams = OverlapParams.new()
--- only characters get listed, map parts are never checked
 hitParams.FilterType = Enum.RaycastFilterType.Include
 
 local function flat(vector: Vector3): Vector3
-	-- ranges and facing are measured on the ground plane, slopes and jumps would skew them
 	return Vector3.new(vector.X, 0, vector.Z)
 end
 
 local function readNumber(model: Model, name: string, fallback: number): number
 	local value = model:GetAttribute(name)
-	-- a missing or mistyped attribute falls back to the default instead of breaking the rig
 	if typeof(value) ~= "number" then
 		return fallback
 	end
@@ -166,7 +161,7 @@ local function readSettings(model: Model): Settings
 		windup = readNumber(model, "Windup", DEFAULTS.windup),
 		recovery = readNumber(model, "Recovery", DEFAULTS.recovery),
 		cooldown = readNumber(model, "Cooldown", DEFAULTS.cooldown),
-		-- whole and at least 1, startSwing cycles the combo with a modulo of it
+		-- integer, at least 1
 		comboLength = math.max(1, math.floor(comboLength)),
 		guardChance = readNumber(model, "GuardChance", DEFAULTS.guardChance),
 	}
@@ -175,7 +170,6 @@ end
 local function partsOf(model: Model): (Humanoid?, BasePart?)
 	local humanoid = model:FindFirstChildOfClass("Humanoid")
 	local root = model:FindFirstChild("HumanoidRootPart")
-	-- needs both: the Humanoid walks it, the root carries the aligner and the physics owner
 	if not (humanoid and humanoid:IsA("Humanoid") and root and root:IsA("BasePart")) then
 		return nil, nil
 	end
@@ -183,7 +177,6 @@ local function partsOf(model: Model): (Humanoid?, BasePart?)
 end
 
 local function livingParts(model: Model?): (Humanoid?, BasePart?)
-	-- a removed character keeps its lua reference but loses its parent
 	if not model or not model.Parent then
 		return nil, nil
 	end
@@ -199,13 +192,13 @@ local function setState(npc: Npc, state: State): ()
 		return
 	end
 	npc.state = state
-	-- other scripts (effects, ui, a combat bridge) can listen to this instead of polling
+	-- exposed for other scripts
 	npc.model:SetAttribute("NpcState", state)
 end
 
 local function face(npc: Npc, point: Vector3): ()
 	local direction = flat(point - npc.root.Position)
-	-- right on top of the point there's no direction, and .Unit of a zero vector is NaN
+	-- avoid NaN from .Unit
 	if direction.Magnitude < 0.05 then
 		return
 	end
@@ -213,18 +206,16 @@ local function face(npc: Npc, point: Vector3): ()
 end
 
 local function aimPoint(npc: Npc, targetRoot: BasePart): Vector3
-	-- leads a running target, keeping a straight line won't dodge every swing
 	local lead = flat(targetRoot.AssemblyLinearVelocity) * npc.settings.windup * AIM_LEAD
 	return targetRoot.Position + lead
 end
 
 local function stopMoving(npc: Npc): ()
-	-- MoveTo its own spot ends the walk without touching velocity
 	npc.humanoid:MoveTo(npc.root.Position)
 end
 
 local function reclaimPhysics(npc: Npc): ()
-	-- knockback from another system can hand the body to a client, the server takes it back
+	-- another system may give a client ownership during knockback
 	if npc.root.Anchored or npc.root:GetNetworkOwner() == nil then
 		return
 	end
@@ -239,7 +230,6 @@ local function playTrack(npc: Npc, name: string): ()
 		return
 	end
 	if LOCOMOTION[name] then
-		-- idle/walk/run swap with each other and never restart while already playing
 		if npc.locomotion == name then
 			return
 		end
@@ -253,12 +243,11 @@ local function playTrack(npc: Npc, name: string): ()
 end
 
 local function animatorOf(humanoid: Humanoid): Animator
-	-- tracks played through a server side Animator replicate to every client
 	local found = humanoid:FindFirstChildOfClass("Animator")
 	if found and found:IsA("Animator") then
 		return found
 	end
-	local animator = Instance.new("Animator") -- hand built rigs often come without one
+	local animator = Instance.new("Animator")
 	animator.Parent = humanoid
 	return animator
 end
@@ -272,9 +261,8 @@ local function loadTracks(npc: Npc): ()
 		end
 		local animation = Instance.new("Animation")
 		animation.AnimationId = id
-		-- loaded once here, loading on every swing would pile up tracks
 		local track = animator:LoadAnimation(animation)
-		-- Action beats Movement, a swing plays over the walk cycle instead of fighting it
+		-- attacks play over the movement anims
 		track.Priority = if LOCOMOTION[name]
 			then Enum.AnimationPriority.Movement
 			else Enum.AnimationPriority.Action
@@ -284,7 +272,7 @@ local function loadTracks(npc: Npc): ()
 end
 
 local function showTell(npc: Npc, color: Color3?, duration: number): ()
-	-- one Highlight per rig that gets toggled, roblox only draws 31 of them at once
+	-- one Highlight per rig, Roblox only renders 31 at once
 	npc.tellToken += 1
 	local token = npc.tellToken
 	if not color then
@@ -295,7 +283,6 @@ local function showTell(npc: Npc, color: Color3?, duration: number): ()
 	npc.tell.OutlineColor = color
 	npc.tell.Enabled = true
 	task.delay(duration, function()
-		-- a newer tell owns the highlight now, leave it alone
 		if npc.tellToken == token then
 			npc.tell.Enabled = false
 		end
@@ -304,20 +291,19 @@ end
 
 local function hasLineOfSight(npc: Npc, character: Model, targetRoot: BasePart): boolean
 	sightParams.FilterDescendantsInstances = { npc.model, character }
-	local origin = npc.root.Position + Vector3.new(0, 1.5, 0) -- eye level, low cover can't hide you
+	local origin = npc.root.Position + Vector3.new(0, 1.5, 0) -- eye height
 	return Workspace:Raycast(origin, targetRoot.Position - origin, sightParams) == nil
 end
 
 local function canSpot(npc: Npc, character: Model, targetRoot: BasePart, range: number): boolean
 	local offset = targetRoot.Position - npc.root.Position
 	local distance = offset.Magnitude
-	-- distance first, it's much cheaper than the raycast
 	if distance > range then
 		return false
 	end
 
 	local ground = flat(offset)
-	-- straight above it the ground offset is zero, that case counts as in view
+	-- skip the FOV check when the offset is vertical
 	if distance > HEARING_RANGE and ground.Magnitude > 0.05 then
 		local facing = flat(npc.root.CFrame.LookVector).Unit
 		if ground.Unit:Dot(facing) < FOV_COS then
@@ -332,7 +318,7 @@ local function nearestTarget(npc: Npc): Model?
 	local bestDistance = math.huge
 	for _, player in Players:GetPlayers() do
 		local character = player.Character
-		local _, targetRoot = livingParts(character) -- skips anyone loading in or dead
+		local _, targetRoot = livingParts(character)
 		if not (character and targetRoot) then
 			continue
 		end
@@ -346,7 +332,7 @@ local function nearestTarget(npc: Npc): Model?
 end
 
 local function creatorOf(npc: Npc): Model?
-	-- classic tools tag the humanoid they hit with a "creator" ObjectValue pointing at the player
+	-- classic tools tag the victim with a creator ObjectValue
 	local tag = npc.humanoid:FindFirstChild("creator")
 	if not (tag and tag:IsA("ObjectValue")) then
 		return nil
@@ -359,10 +345,9 @@ local function creatorOf(npc: Npc): Model?
 end
 
 local function releaseTurns(npc: Npc): ()
-	-- a turn stuck on a dead or distracted npc would leave every waiter circling forever
 	for target, turn in turns do
 		if turn.holder == npc then
-			turns[target] = nil -- luau allows clearing keys mid iteration
+			turns[target] = nil
 		end
 	end
 end
@@ -371,7 +356,6 @@ local function setTarget(npc: Npc, target: Model?, now: number): ()
 	if npc.target == target then
 		return
 	end
-	-- whatever queue it stood in was for the old target, its place there means nothing now
 	releaseTurns(npc)
 	npc.target = target
 	npc.waitingSince = math.huge
@@ -400,19 +384,19 @@ local function currentTurn(npc: Npc, target: Model, now: number): Turn
 	if turn and holds(turn.holder, target) then
 		return turn
 	end
-	-- the holder died, switched target or despawned: queue first, the asking npc if it's alone
+	-- holder is gone, give the turn to the longest waiter
 	local fresh: Turn = { holder = longestWaiter(target) or npc, endsAt = now + TURN_TIME }
 	turns[target] = fresh
 	return fresh
 end
 
--- the holder swings, the rest circle, after TURN_TIME the longest waiter takes over
+-- one attacker per target, the rest circle until their turn
 local function hasTurn(npc: Npc, target: Model, now: number): boolean
 	local turn = currentTurn(npc, target, now)
 	if turn.holder ~= npc and now >= turn.endsAt and turn.holder.state ~= "Windup" then
 		local nextUp = longestWaiter(target, turn.holder)
 		if nextUp then
-			turn.holder.waitingSince = now -- back of the line
+			turn.holder.waitingSince = now
 			turn.holder = nextUp
 		end
 		turn.endsAt = now + TURN_TIME
@@ -421,7 +405,6 @@ local function hasTurn(npc: Npc, target: Model, now: number): boolean
 		npc.waitingSince = math.huge
 		return true
 	end
-	-- stamped once, re-stamping every think would reset its place in the queue
 	if npc.waitingSince == math.huge then
 		npc.waitingSince = now
 	end
@@ -429,17 +412,16 @@ local function hasTurn(npc: Npc, target: Model, now: number): boolean
 end
 
 local function requestPath(npc: Npc, goal: Vector3): ()
-	-- one request per npc and a shared cap, a pack stuck behind one wall can't flood the pathfinder
+	-- one request per npc plus a global cap
 	if npc.pathPending or pathsRunning >= MAX_PATHS then
 		return
 	end
 	npc.pathPending = true
 	pathsRunning += 1
 
-	-- ComputeAsync yields, its own thread keeps the heartbeat loop from waiting on it
+	-- ComputeAsync yields
 	task.spawn(function()
 		local path = PathfindingService:CreatePath(PATH_AGENT)
-		-- navmesh edge cases can throw, it just keeps walking straight then
 		local ok = pcall(path.ComputeAsync, path, npc.root.Position, goal)
 		pathsRunning -= 1
 		npc.pathPending = false
@@ -447,7 +429,7 @@ local function requestPath(npc: Npc, goal: Vector3): ()
 			return
 		end
 		npc.path = path:GetWaypoints()
-		npc.pathIndex = 2 -- waypoint 1 is where it already stands
+		npc.pathIndex = 2 -- waypoint 1 is the start position
 		npc.pathUntil = os.clock() + PATH_FOLLOW_TIME
 		npc.pathGoal = goal
 	end)
@@ -460,7 +442,6 @@ local function followPath(npc: Npc, now: number): boolean
 		return false
 	end
 	local waypoint = path[npc.pathIndex]
-	-- close enough to this one, move the index to the next
 	if waypoint and flat(waypoint.Position - npc.root.Position).Magnitude < WAYPOINT_REACH then
 		npc.pathIndex += 1
 		waypoint = path[npc.pathIndex]
@@ -469,7 +450,6 @@ local function followPath(npc: Npc, now: number): boolean
 		npc.path = nil
 		return false
 	end
-	-- the pathfinder flags ledges it planned to jump
 	if waypoint.Action == Enum.PathWaypointAction.Jump then
 		npc.humanoid.Jump = true
 	end
@@ -478,7 +458,7 @@ local function followPath(npc: Npc, now: number): boolean
 	return true
 end
 
--- straight line by default, a computed path only once it has been stuck for STUCK_TIME
+-- move directly, fall back to pathfinding when stuck
 local function walkTo(npc: Npc, goal: Vector3, speed: number, now: number, dt: number): ()
 	npc.humanoid.WalkSpeed = speed
 	playTrack(npc, if speed > npc.settings.walkSpeed then "Run" else "Walk")
@@ -490,7 +470,7 @@ local function walkTo(npc: Npc, goal: Vector3, speed: number, now: number, dt: n
 		face(npc, goal)
 	end
 
-	-- measured over the whole think gap, one frame of movement is far too noisy
+	-- speed over the think interval
 	local moved = flat(npc.root.Position - npc.lastPosition).Magnitude / math.max(dt, 1e-3)
 	npc.lastPosition = npc.root.Position
 	if moved >= STUCK_SPEED or npc.path then
@@ -505,7 +485,7 @@ local function walkTo(npc: Npc, goal: Vector3, speed: number, now: number, dt: n
 end
 
 local function slowPlayer(humanoid: Humanoid): ()
-	-- clients own their character physics, a server shove barely registers but WalkSpeed does
+	-- slow instead of knockback, the client owns its character physics
 	if humanoid:GetAttribute("BaseWalkSpeed") == nil then
 		humanoid:SetAttribute("BaseWalkSpeed", humanoid.WalkSpeed)
 	end
@@ -513,7 +493,6 @@ local function slowPlayer(humanoid: Humanoid): ()
 	local stamp = os.clock()
 	humanoid:SetAttribute("SlowedAt", stamp)
 	task.delay(SLOW_TIME, function()
-		-- a later hit restarted the slow, that one restores the speed
 		if humanoid:GetAttribute("SlowedAt") ~= stamp then
 			return
 		end
@@ -527,13 +506,13 @@ local function slowPlayer(humanoid: Humanoid): ()
 end
 
 local function hitCharacter(npc: Npc, character: Model, humanoid: Humanoid): ()
-	-- a game with its own combat system takes the hit over, blocks and hit reactions included
+	-- optional HitRelay lets another combat system apply the hit
 	local relay = script:FindFirstChild("HitRelay")
 	if relay and relay:IsA("BindableEvent") then
 		relay:Fire(npc.model, character, npc.settings.damage, npc.combo)
 		return
 	end
-	humanoid:TakeDamage(npc.settings.damage) -- unlike setting Health, this respects ForceFields
+	humanoid:TakeDamage(npc.settings.damage) -- TakeDamage respects ForceFields
 	slowPlayer(humanoid)
 end
 
@@ -549,15 +528,14 @@ end
 
 local function landSwing(npc: Npc, now: number): ()
 	local settings = npc.settings
-	-- the box starts at the chest and reaches attackRange in front of it
 	local boxCFrame = npc.root.CFrame * CFrame.new(0, 0, -settings.attackRange / 2)
 	local boxSize = Vector3.new(HITBOX_WIDTH, HITBOX_HEIGHT, settings.attackRange)
-	hitParams.FilterDescendantsInstances = playerCharacters() -- rebuilt each swing, people respawn
-	-- one box query at the hit frame instead of Touched, which misses fast or overlapping limbs
+	hitParams.FilterDescendantsInstances = playerCharacters()
+	-- hitbox query at the hit frame
 	local struck: { [Model]: boolean } = {}
 	for _, part in Workspace:GetPartBoundsInBox(boxCFrame, boxSize, hitParams) do
 		local character = part:FindFirstAncestorOfClass("Model")
-		-- several limbs of one body land in the box, each body is hit once
+		-- hit each character once
 		if not (character and character:IsA("Model")) or struck[character] then
 			continue
 		end
@@ -569,30 +547,30 @@ local function landSwing(npc: Npc, now: number): ()
 	end
 
 	setState(npc, "Recover")
-	npc.recoverUntil = now + settings.recovery -- the opening players get to hit back
+	npc.recoverUntil = now + settings.recovery
 	local chained = npc.combo < settings.comboLength and math.random() < CHAIN_CHANCE
 	if not chained then
 		npc.combo = 0
 	end
-	-- 80 to 120% of the cooldown, a fixed rhythm would be easy to time
+	-- randomised cooldown
 	local rest = if chained then 0 else settings.cooldown * (0.8 + math.random() * 0.4)
 	npc.nextAttack = npc.recoverUntil + rest
 end
 
 local function startSwing(npc: Npc, targetRoot: BasePart, now: number): ()
 	local settings = npc.settings
-	npc.combo = npc.combo % settings.comboLength + 1 -- 1, 2, 3, then back to 1
+	npc.combo = npc.combo % settings.comboLength + 1
 	npc.swingId += 1
 	local swingId = npc.swingId
 	setState(npc, "Windup")
 	stopMoving(npc)
-	playTrack(npc, "Idle") -- legs stop walking under the swing
+	playTrack(npc, "Idle")
 	face(npc, aimPoint(npc, targetRoot))
 	npc.commitAt = now + settings.windup * COMMIT_SHARE
 	showTell(npc, TELL_COLOR, settings.windup)
 	playTrack(npc, "Attack" .. npc.combo)
 	task.delay(settings.windup, function()
-		-- a flinch, a block, death or despawn during the windup cancels the hit
+		-- cancelled if interrupted or removed during the windup
 		if npc.swingId ~= swingId or npc.state ~= "Windup" or npcs[npc.model] ~= npc then
 			return
 		end
@@ -614,16 +592,16 @@ end
 local function raiseGuard(npc: Npc, now: number): ()
 	interrupt(npc, "Guard")
 	npc.guardUntil = now + GUARD_TIME
-	-- a combat system can read these to block or parry its own hits
+	-- read by external combat systems
 	npc.model:SetAttribute("Blocking", true)
 	npc.model:SetAttribute("Parrying", true)
 	showTell(npc, GUARD_COLOR, GUARD_TIME)
 	playTrack(npc, "Block")
-	table.clear(npc.hitTimes) -- the count restarts, one block can't lead straight into another
+	table.clear(npc.hitTimes)
 end
 
 local function countRecentHits(npc: Npc, now: number): number
-	-- backwards, table.remove shifts everything after the removed index
+	-- iterate backwards while removing
 	for index = #npc.hitTimes, 1, -1 do
 		if now - npc.hitTimes[index] > GUARD_WINDOW then
 			table.remove(npc.hitTimes, index)
@@ -632,20 +610,20 @@ local function countRecentHits(npc: Npc, now: number): number
 	return #npc.hitTimes
 end
 
--- every reaction to damage starts here: block refund, retargeting, guarding or a flinch
+-- damage reactions: block refund, retarget, guard or flinch
 local function onHealthChanged(npc: Npc): ()
-	-- the current value, not the event's: deferred events can deliver two hits in one batch
+	-- read Health directly, deferred events can batch changes
 	local health = npc.humanoid.Health
 	local lost = npc.lastHealth - health
 	npc.lastHealth = health
-	-- walking home it shrugs hits off, else kiting it at the leash edge would keep it out forever
+	-- no reactions while returning home, the damage itself still applies
 	if lost <= 0 or health <= 0 or npc.state == "Return" then
 		return
 	end
 
 	local now = os.clock()
 	if now < npc.guardUntil then
-		-- setting Health fires this again as a gain, which returns above
+		-- the refund fires HealthChanged again as a gain
 		npc.humanoid.Health = math.min(npc.humanoid.MaxHealth, health + lost * BLOCK_REFUND)
 		npc.lastHealth = npc.humanoid.Health
 		return
@@ -655,7 +633,6 @@ local function onHealthChanged(npc: Npc): ()
 		setTarget(npc, attacker, now)
 	end
 	table.insert(npc.hitTimes, now)
-	-- the random chance keeps the block from being a guaranteed counter
 	if countRecentHits(npc, now) >= GUARD_HITS and math.random() < npc.settings.guardChance then
 		raiseGuard(npc, now)
 		return
@@ -665,7 +642,7 @@ local function onHealthChanged(npc: Npc): ()
 	playTrack(npc, "Hurt")
 end
 
--- waiting npcs orbit the target and spread out so they don't stack on one side
+-- orbit the target, spaced apart from other circling npcs
 local function circle(npc: Npc, targetRoot: BasePart, dt: number): ()
 	local center = targetRoot.Position
 	local offset = flat(npc.root.Position - center)
@@ -679,17 +656,17 @@ local function circle(npc: Npc, targetRoot: BasePart, dt: number): ()
 			continue
 		end
 		local theirs = flat(other.root.Position - center)
-		-- signed difference of the two angles, wrapped to -pi..pi
+		-- signed angle difference in [-pi, pi]
 		local gap = (angle - math.atan2(theirs.Z, theirs.X) + math.pi) % (2 * math.pi) - math.pi
 		if math.abs(gap) < CIRCLE_SPACING then
-			-- half the overlap each, the other one moves the other half on its own think
+			-- each npc corrects half of the overlap
 			angle += (if gap >= 0 then 1 else -1) * (CIRCLE_SPACING - math.abs(gap)) * 0.5
 		end
 	end
 	setState(npc, "Circle")
 	npc.humanoid.WalkSpeed = npc.settings.walkSpeed
 	npc.humanoid:MoveTo(center + Vector3.new(math.cos(angle), 0, math.sin(angle)) * CIRCLE_RADIUS)
-	face(npc, center) -- strafes sideways but keeps looking at you
+	face(npc, center)
 	playTrack(npc, "Walk")
 end
 
@@ -704,7 +681,7 @@ local function keepTarget(npc: Npc, now: number): (Model?, BasePart?)
 		npc.lastSeenAt = now
 		npc.lastSeenPosition = targetRoot.Position
 	elseif now - npc.lastSeenAt > LOSE_SIGHT_TIME then
-		setTarget(npc, nil, now) -- lost them
+		setTarget(npc, nil, now)
 		return nil, nil
 	end
 	return target, targetRoot
@@ -718,7 +695,7 @@ local function goHome(npc: Npc, now: number, dt: number): ()
 	if npc.state == "Idle" then
 		return
 	end
-	-- back from a leash reset: full heal, dragging it out and back shouldn't be free damage
+	-- full heal after returning from a leash reset
 	if npc.state == "Return" then
 		npc.humanoid.Health = npc.humanoid.MaxHealth
 		npc.lastHealth = npc.humanoid.Health
@@ -736,7 +713,7 @@ local function fight(npc: Npc, target: Model, targetRoot: BasePart, now: number,
 	end
 
 	setState(npc, "Chase")
-	-- out of sight it heads for the last place it saw you, not straight through the wall
+	-- chase the last seen position when line of sight is lost
 	local seen = now - npc.lastSeenAt < THINK_INTERVAL * 2
 	local goal = if seen then targetRoot.Position else npc.lastSeenPosition or targetRoot.Position
 	local distance = flat(targetRoot.Position - npc.root.Position).Magnitude
@@ -745,7 +722,6 @@ local function fight(npc: Npc, target: Model, targetRoot: BasePart, now: number,
 			startSwing(npc, targetRoot, now)
 			return
 		end
-		-- in range but resting, it squares up instead of walking into you
 		stopMoving(npc)
 		face(npc, targetRoot.Position)
 		playTrack(npc, "Idle")
@@ -754,9 +730,9 @@ local function fight(npc: Npc, target: Model, targetRoot: BasePart, now: number,
 	walkTo(npc, goal, npc.settings.runSpeed, now, dt)
 end
 
--- order matters: outside stuns, timed states, leash, target upkeep, then fight or go home
+-- main decision function, runs every THINK_INTERVAL
 local function think(npc: Npc, now: number, dt: number): ()
-	-- the game's own stuns and ragdolls pause it and cancel whatever it was doing
+	-- external stun from another system
 	if npc.model:GetAttribute("Stunned") == true then
 		if npc.state ~= "Stunned" and npc.state ~= "Return" then
 			interrupt(npc, "Stunned")
@@ -773,7 +749,7 @@ local function think(npc: Npc, now: number, dt: number): ()
 			npc.model:SetAttribute("Parrying", now < npc.guardUntil - GUARD_TIME + PARRY_WINDOW)
 			local _, targetRoot = livingParts(npc.target)
 			if targetRoot then
-				face(npc, targetRoot.Position) -- the block stays pointed at whoever is hitting it
+				face(npc, targetRoot.Position)
 			end
 			return
 		end
@@ -791,7 +767,7 @@ local function think(npc: Npc, now: number, dt: number): ()
 	if state == "Recover" and now < npc.recoverUntil then
 		return
 	end
-	-- deaf to players on the way back, else it could be pulled out again halfway home
+	-- ignore players until home
 	if state == "Return" then
 		goHome(npc, now, dt)
 		return
@@ -817,7 +793,7 @@ local function think(npc: Npc, now: number, dt: number): ()
 end
 
 local function unregister(npc: Npc): ()
-	-- death, untagging and despawning can all land here, only the first call cleans up
+	-- called on death, untag and removal, only the first call runs
 	if npcs[npc.model] ~= npc then
 		return
 	end
@@ -825,7 +801,6 @@ local function unregister(npc: Npc): ()
 	for _, connection in npc.connections do
 		connection:Disconnect()
 	end
-	-- destroyed too, re-tagging the same rig later would otherwise stack a second set
 	npc.tell:Destroy()
 	npc.aligner:Destroy()
 	npc.facing:Destroy()
@@ -836,7 +811,7 @@ local function respawnLater(npc: Npc): ()
 	unregister(npc)
 	task.delay(RESPAWN_TIME, function()
 		npc.model:Destroy()
-		-- the clone keeps the tag, parenting it fires the added signal and it registers itself
+		-- the clone keeps the tag, so it registers again when parented
 		local fresh = npc.template:Clone()
 		fresh.Parent = npc.parent
 	end)
@@ -848,9 +823,8 @@ local function makeAligner(root: BasePart, rotation: CFrame): (Attachment, Align
 	attachment.Parent = root
 
 	local aligner = Instance.new("AlignOrientation")
-	aligner.Mode = Enum.OrientationAlignmentMode.OneAttachment -- aims at its own CFrame property
+	aligner.Mode = Enum.OrientationAlignmentMode.OneAttachment
 	aligner.Attachment0 = attachment
-	-- enough torque to turn the whole rig, Responsiveness 25 eases it round instead of snapping
 	aligner.MaxTorque = 1e6
 	aligner.Responsiveness = 25
 	aligner.CFrame = rotation
@@ -861,15 +835,15 @@ end
 local function makeTell(model: Model): Highlight
 	local tell = Instance.new("Highlight")
 	tell.Name = "NpcTell"
-	tell.FillTransparency = 0.8 -- light fill, the animation underneath stays readable
-	tell.DepthMode = Enum.HighlightDepthMode.Occluded -- no seeing a windup through walls
+	tell.FillTransparency = 0.8
+	tell.DepthMode = Enum.HighlightDepthMode.Occluded
 	tell.Enabled = false
 	tell.Parent = model
 	return tell
 end
 
 local function register(instance: Instance): ()
-	-- templates in storage can carry the tag too, only rigs in the world get registered
+	-- only rigs inside Workspace
 	if not instance:IsA("Model") or npcs[instance] or not instance:IsDescendantOf(Workspace) then
 		return
 	end
@@ -878,14 +852,14 @@ local function register(instance: Instance): ()
 	if not (humanoid and root and parent) then
 		return
 	end
-	-- cloned before anything below changes the rig, respawns start from the original
+	-- clone before modifying the rig
 	local template = instance:Clone()
 	for _, part in instance:GetDescendants() do
 		if part:IsA("BasePart") then
 			part.CollisionGroup = NPC_GROUP
 		end
 	end
-	-- server owned physics, otherwise the nearest player's client would be simulating it
+	-- server owns npc physics
 	if root:CanSetNetworkOwnership() then
 		root:SetNetworkOwner(nil)
 	end
@@ -908,7 +882,7 @@ local function register(instance: Instance): ()
 		state = "Idle",
 		lastSeenAt = 0,
 		lastThink = os.clock(),
-		-- random offset, a whole camp shouldn't decide on the exact same frame
+		-- stagger the first think
 		nextThink = os.clock() + math.random() * THINK_INTERVAL,
 		nextAttack = 0,
 		recoverUntil = 0,
@@ -934,7 +908,7 @@ local function register(instance: Instance): ()
 	loadTracks(npc)
 	playTrack(npc, "Idle")
 
-	-- HealthChanged catches every damage source: tools, scripts, explosions, other systems
+	-- covers any damage source
 	table.insert(npc.connections, humanoid.HealthChanged:Connect(function()
 		onHealthChanged(npc)
 	end))
@@ -946,17 +920,17 @@ local function register(instance: Instance): ()
 			unregister(npc)
 		end
 	end))
-	npcs[instance] = npc -- from here the heartbeat loop starts thinking for it
+	npcs[instance] = npc
 end
 
--- one Heartbeat connection for every npc, each thinks when its own interval comes up
+-- single Heartbeat loop for all npcs
 RunService.Heartbeat:Connect(function()
 	local now = os.clock()
 	for _, npc in npcs do
 		if now < npc.nextThink then
 			continue
 		end
-		local dt = now - npc.lastThink -- real time since its last think, frames can arrive late
+		local dt = now - npc.lastThink
 		npc.lastThink = now
 		npc.nextThink = now + THINK_INTERVAL
 		think(npc, now, dt)
@@ -964,7 +938,6 @@ RunService.Heartbeat:Connect(function()
 end)
 
 local function watchPlayer(player: Player): ()
-	-- a character that's gone can't keep a queue of npcs waiting on it
 	player.CharacterRemoving:Connect(function(character: Model)
 		turns[character] = nil
 	end)
@@ -985,7 +958,7 @@ CollectionService:GetInstanceRemovedSignal(NPC_TAG):Connect(function(instance: I
 		unregister(npc)
 	end
 end)
--- rigs already tagged when the server starts
+-- rigs that exist before this script runs
 for _, instance in CollectionService:GetTagged(NPC_TAG) do
-	task.spawn(register, instance) -- own thread each, one broken rig can't stop the rest loading
+	task.spawn(register, instance)
 end
